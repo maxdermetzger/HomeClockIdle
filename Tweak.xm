@@ -4,6 +4,7 @@
 #import <objc/message.h>
 #import <rootless.h>
 #import <mach/mach.h>
+#import <dlfcn.h>
 
 static NSString *const kPrefsPath = @"/var/mobile/Library/Preferences/com.example.homeclockidle.plist";
 static const NSTimeInterval kDefaultIdleTimeout = 60.0;
@@ -15,9 +16,9 @@ typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
 typedef struct __IOHIDEvent *IOHIDEventRef;
 typedef void (*IOHIDEventSystemClientEventCallback)(void *target, void *refcon, void *queue, IOHIDEventRef event);
 
-extern IOHIDEventSystemClientRef IOHIDEventSystemClientCreate(CFAllocatorRef allocator) __attribute__((weak_import));
-extern void IOHIDEventSystemClientScheduleWithDispatchQueue(IOHIDEventSystemClientRef client, dispatch_queue_t queue) __attribute__((weak_import));
-extern void IOHIDEventSystemClientRegisterEventCallback(IOHIDEventSystemClientRef client, IOHIDEventSystemClientEventCallback callback, void *target, void *refcon) __attribute__((weak_import));
+typedef IOHIDEventSystemClientRef (*HCI_IOHIDEventSystemClientCreate_t)(CFAllocatorRef allocator);
+typedef void (*HCI_IOHIDEventSystemClientScheduleWithDispatchQueue_t)(IOHIDEventSystemClientRef client, dispatch_queue_t queue);
+typedef void (*HCI_IOHIDEventSystemClientRegisterEventCallback_t)(IOHIDEventSystemClientRef client, IOHIDEventSystemClientEventCallback callback, void *target, void *refcon);
 
 @interface HCIIdleController : NSObject
 @property (nonatomic, strong) NSTimer *idleTimer;
@@ -45,7 +46,7 @@ static void HCIStartAppWithBundleID(NSString *bundleID) {
         Class fbServiceClass = NSClassFromString(@"FBSSystemService");
         id service = nil;
         if (fbServiceClass && [fbServiceClass respondsToSelector:@selector(sharedService)]) {
-             service = ((id (*)(Class, SEL))objc_msgSend)(fbServiceClass, @selector(sharedService));
+            service = ((id (*)(Class, SEL))objc_msgSend)(fbServiceClass, @selector(sharedService));
         }
 
         if (service && [service respondsToSelector:@selector(openApplication:options:withResult:)]) {
@@ -143,17 +144,27 @@ static void HCIHandleHIDEvent(void *target, void *refcon, void *queue, IOHIDEven
 }
 
 - (void)setupHIDMonitoring {
-    if (!IOHIDEventSystemClientCreate || !IOHIDEventSystemClientScheduleWithDispatchQueue || !IOHIDEventSystemClientRegisterEventCallback) {
+    void *iokitHandle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+    if (!iokitHandle) {
+        NSLog(@"[HomeClockIdle] IOKit konnte nicht geladen werden.");
+        return;
+    }
+
+    HCI_IOHIDEventSystemClientCreate_t createFn = (HCI_IOHIDEventSystemClientCreate_t)dlsym(iokitHandle, "IOHIDEventSystemClientCreate");
+    HCI_IOHIDEventSystemClientScheduleWithDispatchQueue_t scheduleFn = (HCI_IOHIDEventSystemClientScheduleWithDispatchQueue_t)dlsym(iokitHandle, "IOHIDEventSystemClientScheduleWithDispatchQueue");
+    HCI_IOHIDEventSystemClientRegisterEventCallback_t registerFn = (HCI_IOHIDEventSystemClientRegisterEventCallback_t)dlsym(iokitHandle, "IOHIDEventSystemClientRegisterEventCallback");
+
+    if (!createFn || !scheduleFn || !registerFn) {
         NSLog(@"[HomeClockIdle] IOKit HIDEventSystemClient Symbole nicht verfügbar.");
         return;
     }
 
-    IOHIDEventSystemClientRef client = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
+    IOHIDEventSystemClientRef client = createFn(kCFAllocatorDefault);
     if (!client) return;
 
     dispatch_queue_t hidQueue = dispatch_queue_create("com.example.homeclockidle.hid", DISPATCH_QUEUE_SERIAL);
-    IOHIDEventSystemClientScheduleWithDispatchQueue(client, hidQueue);
-    IOHIDEventSystemClientRegisterEventCallback(client, HCIHandleHIDEvent, (__bridge void *)self, NULL);
+    scheduleFn(client, hidQueue);
+    registerFn(client, HCIHandleHIDEvent, (__bridge void *)self, NULL);
 }
 
 - (void)scheduleIdleTimer {
