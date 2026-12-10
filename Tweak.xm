@@ -1,85 +1,49 @@
 #import <UIKit/UIKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
-#import <objc/message.h>
 #import <rootless.h>
-#import <dlfcn.h>
 
 static NSString *const kPrefsPath = @"/var/mobile/Library/Preferences/com.example.homeclockidle.plist";
 static const NSTimeInterval kDefaultIdleTimeout = 60.0;
-static NSString *const kDefaultClockBundleID = @"com.apple.mobiletimer";
-static NSString *const kHomeBundleID = @"com.apple.Home";
-static const NSTimeInterval kLaunchCooldown = 4.0;
+static const NSTimeInterval kDismissCooldown = 0.6;
 
-@interface UIApplication (PrivateLaunch)
-- (BOOL)launchApplicationWithIdentifier:(NSString *)identifier suspended:(BOOL)suspended;
+@interface HCIOverlayWindow : UIWindow
+@property (nonatomic, copy) void (^onUserTouch)(void);
 @end
 
-@interface HCIIdleController : NSObject
+@implementation HCIOverlayWindow
+- (void)sendEvent:(UIEvent *)event {
+    [super sendEvent:event];
+    if (event.type == UIEventTypeTouches && self.onUserTouch) {
+        for (UITouch *touch in event.allTouches) {
+            if (touch.phase == UITouchPhaseBegan) {
+                self.onUserTouch();
+                break;
+            }
+        }
+    }
+}
+@end
+
+@interface HCIClockController : NSObject
 @property (nonatomic, strong) NSTimer *idleTimer;
+@property (nonatomic, strong) NSTimer *clockTickTimer;
+@property (nonatomic, strong) HCIOverlayWindow *clockWindow;
+@property (nonatomic, strong) UILabel *timeLabel;
+@property (nonatomic, strong) UILabel *dateLabel;
 @property (nonatomic, assign) NSTimeInterval idleTimeout;
-@property (nonatomic, copy) NSString *clockBundleID;
-@property (nonatomic, copy) NSString *clockURLScheme;
-@property (nonatomic, assign) BOOL launchedClockByIdle;
-@property (nonatomic, assign) NSTimeInterval lastAutomatedActionTime;
+@property (nonatomic, assign) NSTimeInterval lastToggleTime;
+@property (nonatomic, assign) BOOL showingClock;
 + (instancetype)sharedInstance;
 - (void)reloadSettings;
-- (void)recordUserActivity;
 - (void)scheduleIdleTimer;
+- (void)recordActivityFromTouch;
 @end
 
-static BOOL HCIIsInCooldown(void) {
-    HCIIdleController *ctrl = [HCIIdleController sharedInstance];
-    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    return (now - ctrl.lastAutomatedActionTime) < kLaunchCooldown;
-}
-
-static void HCIStartAppWithBundleID(NSString *bundleID) {
-    if (bundleID.length == 0) return;
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        // 1. Methode: SpringBoard launchApplicationWithIdentifier:suspended:
-        UIApplication *app = [UIApplication sharedApplication];
-        if ([app respondsToSelector:@selector(launchApplicationWithIdentifier:suspended:)]) {
-            BOOL ok = [app launchApplicationWithIdentifier:bundleID suspended:NO];
-            if (ok) return;
-        }
-
-        // 2. Methode: FBSSystemService
-        Class fbServiceClass = NSClassFromString(@"FBSSystemService");
-        id service = nil;
-        if (fbServiceClass && [fbServiceClass respondsToSelector:@selector(sharedService)]) {
-            service = ((id (*)(Class, SEL))objc_msgSend)(fbServiceClass, @selector(sharedService));
-        }
-        if (service && [service respondsToSelector:@selector(openApplication:options:withResult:)]) {
-            NSDictionary *options = @{ @"__FBSSystemServiceOpenOptionUnlockDevice": @YES };
-            void (^resultBlock)(NSError *error) = ^(NSError *error) {};
-            ((void (*)(id, SEL, NSString *, NSDictionary *, id))objc_msgSend)(
-                service,
-                @selector(openApplication:options:withResult:),
-                bundleID,
-                options,
-                resultBlock
-            );
-            return;
-        }
-
-        // 3. Methode: URL-Scheme Fallback
-        NSString *scheme = [HCIIdleController sharedInstance].clockURLScheme;
-        if ([bundleID isEqualToString:kHomeBundleID]) {
-            NSURL *homeURL = [NSURL URLWithString:@"com.apple.Home://"];
-            if (homeURL) [app openURL:homeURL options:@{} completionHandler:nil];
-        } else if (scheme.length > 0) {
-            NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@://", scheme]];
-            if (url) [app openURL:url options:@{} completionHandler:nil];
-        }
-    });
-}
-
-@implementation HCIIdleController
+@implementation HCIClockController
 
 + (instancetype)sharedInstance {
-    static HCIIdleController *instance = nil;
+    static HCIClockController *instance = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         instance = [[self alloc] init];
@@ -91,10 +55,8 @@ static void HCIStartAppWithBundleID(NSString *bundleID) {
     self = [super init];
     if (self) {
         _idleTimeout = kDefaultIdleTimeout;
-        _clockBundleID = [kDefaultClockBundleID copy];
-        _clockURLScheme = @"";
-        _launchedClockByIdle = NO;
-        _lastAutomatedActionTime = 0;
+        _showingClock = NO;
+        _lastToggleTime = 0;
         [self reloadSettings];
         [self scheduleIdleTimer];
     }
@@ -102,102 +64,145 @@ static void HCIStartAppWithBundleID(NSString *bundleID) {
 }
 
 - (void)reloadSettings {
-    NSString *resolvedPath = ROOT_PATH_NS(kPrefsPath);
-    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:resolvedPath];
-
+    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:ROOT_PATH_NS(kPrefsPath)];
     NSNumber *timeoutNum = prefs[@"IdleTimeout"];
     if ([timeoutNum respondsToSelector:@selector(doubleValue)] && timeoutNum.doubleValue >= 5.0) {
         self.idleTimeout = timeoutNum.doubleValue;
     } else {
         self.idleTimeout = kDefaultIdleTimeout;
     }
+}
 
-    NSString *bundleID = prefs[@"ClockBundleID"];
-    if ([bundleID isKindOfClass:[NSString class]] && bundleID.length > 0) {
-        self.clockBundleID = bundleID;
-    } else {
-        self.clockBundleID = kDefaultClockBundleID;
-    }
+- (void)ensureClockWindow {
+    if (self.clockWindow) return;
 
-    NSString *scheme = prefs[@"ClockURLScheme"];
-    if ([scheme isKindOfClass:[NSString class]]) {
-        self.clockURLScheme = scheme;
-    } else {
-        self.clockURLScheme = @"";
-    }
+    CGRect bounds = [UIScreen mainScreen].bounds;
+    HCIOverlayWindow *win = [[HCIOverlayWindow alloc] initWithFrame:bounds];
+    win.windowLevel = UIWindowLevelAlert + 100;
+    win.backgroundColor = [UIColor blackColor];
+    win.hidden = YES;
+
+    UIViewController *vc = [[UIViewController alloc] init];
+    vc.view.backgroundColor = [UIColor blackColor];
+
+    UILabel *timeLbl = [[UILabel alloc] initWithFrame:CGRectMake(20, bounds.size.height * 0.28, bounds.size.width - 40, 180)];
+    timeLbl.textColor = [UIColor whiteColor];
+    timeLbl.textAlignment = NSTextAlignmentCenter;
+    timeLbl.font = [UIFont monospacedDigitSystemFontOfSize:140 weight:UIFontWeightLight];
+    timeLbl.adjustsFontSizeToFitWidth = YES;
+    timeLbl.minimumScaleFactor = 0.4;
+
+    UILabel *dateLbl = [[UILabel alloc] initWithFrame:CGRectMake(20, CGRectGetMaxY(timeLbl.frame) + 8, bounds.size.width - 40, 50)];
+    dateLbl.textColor = [UIColor colorWithWhite:0.65 alpha:1.0];
+    dateLbl.textAlignment = NSTextAlignmentCenter;
+    dateLbl.font = [UIFont systemFontOfSize:28 weight:UIFontWeightMedium];
+
+    [vc.view addSubview:timeLbl];
+    [vc.view addSubview:dateLbl];
+    win.rootViewController = vc;
+
+    __weak typeof(self) weakSelf = self;
+    win.onUserTouch = ^{
+        [weakSelf hideClockOverlay];
+    };
+
+    self.timeLabel = timeLbl;
+    self.dateLabel = dateLbl;
+    self.clockWindow = win;
+}
+
+- (void)updateClockText {
+    NSDate *now = [NSDate date];
+
+    NSDateFormatter *timeFmt = [[NSDateFormatter alloc] init];
+    timeFmt.locale = [NSLocale localeWithLocaleIdentifier:@"de_DE"];
+    timeFmt.dateFormat = @"HH:mm";
+
+    NSDateFormatter *dateFmt = [[NSDateFormatter alloc] init];
+    dateFmt.locale = [NSLocale localeWithLocaleIdentifier:@"de_DE"];
+    dateFmt.dateFormat = @"EEEE, d. MMMM";
+
+    self.timeLabel.text = [timeFmt stringFromDate:now];
+    self.dateLabel.text = [dateFmt stringFromDate:now];
+}
+
+- (void)showClockOverlay {
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (self.showingClock || (now - self.lastToggleTime) < kDismissCooldown) return;
+
+    self.showingClock = YES;
+    self.lastToggleTime = now;
+    [self.idleTimer invalidate];
+    self.idleTimer = nil;
+
+    [self ensureClockWindow];
+    [self updateClockText];
+    self.clockWindow.hidden = NO;
+
+    [self.clockTickTimer invalidate];
+    __weak typeof(self) weakSelf = self;
+    self.clockTickTimer = [NSTimer scheduledTimerWithTimeInterval:5.0
+                                                        repeats:YES
+                                                          block:^(NSTimer * _Nonnull timer) {
+        [weakSelf updateClockText];
+    }];
+}
+
+- (void)hideClockOverlay {
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (!self.showingClock || (now - self.lastToggleTime) < kDismissCooldown) return;
+
+    self.showingClock = NO;
+    self.lastToggleTime = now;
+    [self.clockTickTimer invalidate];
+    self.clockTickTimer = nil;
+    self.clockWindow.hidden = YES;
+
+    [self scheduleIdleTimer];
 }
 
 - (void)scheduleIdleTimer {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self.idleTimer invalidate];
-        self.idleTimer = nil;
+    [self.idleTimer invalidate];
+    self.idleTimer = nil;
+    if (self.showingClock) return;
 
-        __weak typeof(self) weakSelf = self;
-        self.idleTimer = [NSTimer scheduledTimerWithTimeInterval:self.idleTimeout
-                                                       repeats:NO
-                                                         block:^(NSTimer * _Nonnull timer) {
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf) return;
-            [strongSelf handleIdleTimeoutReached];
-        }];
-    });
+    __weak typeof(self) weakSelf = self;
+    self.idleTimer = [NSTimer scheduledTimerWithTimeInterval:self.idleTimeout
+                                                   repeats:NO
+                                                     block:^(NSTimer * _Nonnull timer) {
+        [weakSelf showClockOverlay];
+    }];
 }
 
-- (void)handleIdleTimeoutReached {
-    if (HCIIsInCooldown()) {
+- (void)recordActivityFromTouch {
+    if (self.showingClock) {
+        [self hideClockOverlay];
+    } else {
         [self scheduleIdleTimer];
-        return;
-    }
-    if (self.launchedClockByIdle) {
-        return;
-    }
-
-    self.launchedClockByIdle = YES;
-    self.lastAutomatedActionTime = [[NSDate date] timeIntervalSince1970];
-    HCIStartAppWithBundleID(self.clockBundleID);
-}
-
-- (void)recordUserActivity {
-    if (HCIIsInCooldown()) {
-        return;
-    }
-
-    BOOL shouldReturnToHome = self.launchedClockByIdle;
-    self.launchedClockByIdle = NO;
-
-    [self scheduleIdleTimer];
-
-    if (shouldReturnToHome) {
-        self.lastAutomatedActionTime = [[NSDate date] timeIntervalSince1970];
-        HCIStartAppWithBundleID(kHomeBundleID);
     }
 }
 
 @end
 
-// Direkter Touch-Hook auf UIWindow in SpringBoard (erkennt Touches auch während offener Apps)
 %hook UIWindow
 
 - (void)sendEvent:(UIEvent *)event {
     %orig;
+    if (self == [HCIClockController sharedInstance].clockWindow) return;
     if (event.type == UIEventTypeTouches) {
-        [[HCIIdleController sharedInstance] recordUserActivity];
+        for (UITouch *touch in event.allTouches) {
+            if (touch.phase == UITouchPhaseBegan) {
+                [[HCIClockController sharedInstance] recordActivityFromTouch];
+                break;
+            }
+        }
     }
-}
-
-%end
-
-%hook SpringBoard
-
-- (void)applicationDidFinishLaunching:(id)application {
-    %orig;
-    [HCIIdleController sharedInstance];
 }
 
 %end
 
 %ctor {
     @autoreleasepool {
-        [HCIIdleController sharedInstance];
+        [HCIClockController sharedInstance];
     }
 }
