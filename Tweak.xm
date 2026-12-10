@@ -45,7 +45,7 @@ static void HCIStartAppWithBundleID(NSString *bundleID) {
         Class fbServiceClass = NSClassFromString(@"FBSSystemService");
         id service = nil;
         if (fbServiceClass && [fbServiceClass respondsToSelector:@selector(sharedService)]) {
-            service = [fbServiceClass sharedService];
+             service = ((id (*)(Class, SEL))objc_msgSend)(fbServiceClass, @selector(sharedService));
         }
 
         if (service && [service respondsToSelector:@selector(openApplication:options:withResult:)]) {
