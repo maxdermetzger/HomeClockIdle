@@ -73,26 +73,58 @@ static const NSTimeInterval kDismissCooldown = 0.6;
     }
 }
 
+- (UIWindowScene *)activeWindowScene API_AVAILABLE(ios(13.0)) {
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            if (ws.activationState == UISceneActivationStateForegroundActive ||
+                ws.activationState == UISceneActivationStateForegroundInactive) {
+                return ws;
+            }
+        }
+    }
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            return (UIWindowScene *)scene;
+        }
+    }
+    return nil;
+}
+
 - (void)ensureClockWindow {
-    if (self.clockWindow) return;
+    if (self.clockWindow) {
+        UIWindowScene *ws = [self activeWindowScene];
+        if (ws && self.clockWindow.windowScene != ws) {
+            self.clockWindow.windowScene = ws;
+        }
+        return;
+    }
 
     CGRect bounds = [UIScreen mainScreen].bounds;
-    HCIOverlayWindow *win = [[HCIOverlayWindow alloc] initWithFrame:bounds];
-    win.windowLevel = UIWindowLevelAlert + 100;
+    UIWindowScene *ws = [self activeWindowScene];
+    HCIOverlayWindow *win = nil;
+    if (ws) {
+        win = [[HCIOverlayWindow alloc] initWithWindowScene:ws];
+        win.frame = ws.coordinateSpace.bounds;
+    } else {
+        win = [[HCIOverlayWindow alloc] initWithFrame:bounds];
+    }
+
+    win.windowLevel = UIWindowLevelAlert + 200;
     win.backgroundColor = [UIColor blackColor];
     win.hidden = YES;
 
     UIViewController *vc = [[UIViewController alloc] init];
     vc.view.backgroundColor = [UIColor blackColor];
 
-    UILabel *timeLbl = [[UILabel alloc] initWithFrame:CGRectMake(20, bounds.size.height * 0.28, bounds.size.width - 40, 180)];
+    UILabel *timeLbl = [[UILabel alloc] initWithFrame:CGRectMake(20, win.bounds.size.height * 0.28, win.bounds.size.width - 40, 180)];
     timeLbl.textColor = [UIColor whiteColor];
     timeLbl.textAlignment = NSTextAlignmentCenter;
     timeLbl.font = [UIFont monospacedDigitSystemFontOfSize:140 weight:UIFontWeightLight];
     timeLbl.adjustsFontSizeToFitWidth = YES;
     timeLbl.minimumScaleFactor = 0.4;
 
-    UILabel *dateLbl = [[UILabel alloc] initWithFrame:CGRectMake(20, CGRectGetMaxY(timeLbl.frame) + 8, bounds.size.width - 40, 50)];
+    UILabel *dateLbl = [[UILabel alloc] initWithFrame:CGRectMake(20, CGRectGetMaxY(timeLbl.frame) + 8, win.bounds.size.width - 40, 50)];
     dateLbl.textColor = [UIColor colorWithWhite:0.65 alpha:1.0];
     dateLbl.textAlignment = NSTextAlignmentCenter;
     dateLbl.font = [UIFont systemFontOfSize:28 weight:UIFontWeightMedium];
@@ -138,14 +170,17 @@ static const NSTimeInterval kDismissCooldown = 0.6;
     [self ensureClockWindow];
     [self updateClockText];
     self.clockWindow.hidden = NO;
+    [self.clockWindow makeKeyAndVisible];
 
     [self.clockTickTimer invalidate];
     __weak typeof(self) weakSelf = self;
-    self.clockTickTimer = [NSTimer scheduledTimerWithTimeInterval:5.0
-                                                        repeats:YES
-                                                          block:^(NSTimer * _Nonnull timer) {
+    NSTimer *tick = [NSTimer timerWithTimeInterval:5.0
+                                           repeats:YES
+                                             block:^(NSTimer * _Nonnull timer) {
         [weakSelf updateClockText];
     }];
+    [[NSRunLoop mainRunLoop] addTimer:tick forMode:NSRunLoopCommonModes];
+    self.clockTickTimer = tick;
 }
 
 - (void)hideClockOverlay {
@@ -162,16 +197,20 @@ static const NSTimeInterval kDismissCooldown = 0.6;
 }
 
 - (void)scheduleIdleTimer {
-    [self.idleTimer invalidate];
-    self.idleTimer = nil;
-    if (self.showingClock) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.idleTimer invalidate];
+        self.idleTimer = nil;
+        if (self.showingClock) return;
 
-    __weak typeof(self) weakSelf = self;
-    self.idleTimer = [NSTimer scheduledTimerWithTimeInterval:self.idleTimeout
-                                                   repeats:NO
-                                                     block:^(NSTimer * _Nonnull timer) {
-        [weakSelf showClockOverlay];
-    }];
+        __weak typeof(self) weakSelf = self;
+        NSTimer *timer = [NSTimer timerWithTimeInterval:self.idleTimeout
+                                                repeats:NO
+                                                  block:^(NSTimer * _Nonnull t) {
+            [weakSelf showClockOverlay];
+        }];
+        [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+        self.idleTimer = timer;
+    });
 }
 
 - (void)recordActivityFromTouch {
@@ -197,6 +236,16 @@ static const NSTimeInterval kDismissCooldown = 0.6;
             }
         }
     }
+}
+
+%end
+
+%hook SpringBoard
+
+- (void)applicationDidFinishLaunching:(id)application {
+    %orig;
+    [[HCIClockController sharedInstance] reloadSettings];
+    [[HCIClockController sharedInstance] scheduleIdleTimer];
 }
 
 %end
