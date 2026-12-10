@@ -3,7 +3,6 @@
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <rootless.h>
-#import <mach/mach.h>
 #import <dlfcn.h>
 
 static NSString *const kPrefsPath = @"/var/mobile/Library/Preferences/com.example.homeclockidle.plist";
@@ -12,13 +11,9 @@ static NSString *const kDefaultClockBundleID = @"com.apple.mobiletimer";
 static NSString *const kHomeBundleID = @"com.apple.Home";
 static const NSTimeInterval kLaunchCooldown = 4.0;
 
-typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
-typedef struct __IOHIDEvent *IOHIDEventRef;
-typedef void (*IOHIDEventSystemClientEventCallback)(void *target, void *refcon, void *queue, IOHIDEventRef event);
-
-typedef IOHIDEventSystemClientRef (*HCI_IOHIDEventSystemClientCreate_t)(CFAllocatorRef allocator);
-typedef void (*HCI_IOHIDEventSystemClientScheduleWithDispatchQueue_t)(IOHIDEventSystemClientRef client, dispatch_queue_t queue);
-typedef void (*HCI_IOHIDEventSystemClientRegisterEventCallback_t)(IOHIDEventSystemClientRef client, IOHIDEventSystemClientEventCallback callback, void *target, void *refcon);
+@interface UIApplication (PrivateLaunch)
+- (BOOL)launchApplicationWithIdentifier:(NSString *)identifier suspended:(BOOL)suspended;
+@end
 
 @interface HCIIdleController : NSObject
 @property (nonatomic, strong) NSTimer *idleTimer;
@@ -43,21 +38,22 @@ static void HCIStartAppWithBundleID(NSString *bundleID) {
     if (bundleID.length == 0) return;
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        // 1. Methode: SpringBoard launchApplicationWithIdentifier:suspended:
+        UIApplication *app = [UIApplication sharedApplication];
+        if ([app respondsToSelector:@selector(launchApplicationWithIdentifier:suspended:)]) {
+            BOOL ok = [app launchApplicationWithIdentifier:bundleID suspended:NO];
+            if (ok) return;
+        }
+
+        // 2. Methode: FBSSystemService
         Class fbServiceClass = NSClassFromString(@"FBSSystemService");
         id service = nil;
         if (fbServiceClass && [fbServiceClass respondsToSelector:@selector(sharedService)]) {
             service = ((id (*)(Class, SEL))objc_msgSend)(fbServiceClass, @selector(sharedService));
         }
-
         if (service && [service respondsToSelector:@selector(openApplication:options:withResult:)]) {
-            NSDictionary *options = @{
-                @"__FBSSystemServiceOpenOptionUnlockDevice": @YES
-            };
-            void (^resultBlock)(NSError *error) = ^(NSError *error) {
-                if (error) {
-                    NSLog(@"[HomeClockIdle] Fehler beim Starten von %@: %@", bundleID, error);
-                }
-            };
+            NSDictionary *options = @{ @"__FBSSystemServiceOpenOptionUnlockDevice": @YES };
+            void (^resultBlock)(NSError *error) = ^(NSError *error) {};
             ((void (*)(id, SEL, NSString *, NSDictionary *, id))objc_msgSend)(
                 service,
                 @selector(openApplication:options:withResult:),
@@ -68,27 +64,16 @@ static void HCIStartAppWithBundleID(NSString *bundleID) {
             return;
         }
 
+        // 3. Methode: URL-Scheme Fallback
         NSString *scheme = [HCIIdleController sharedInstance].clockURLScheme;
         if ([bundleID isEqualToString:kHomeBundleID]) {
             NSURL *homeURL = [NSURL URLWithString:@"com.apple.Home://"];
-            if (homeURL && [[UIApplication sharedApplication] canOpenURL:homeURL]) {
-                [[UIApplication sharedApplication] openURL:homeURL options:@{} completionHandler:nil];
-            }
+            if (homeURL) [app openURL:homeURL options:@{} completionHandler:nil];
         } else if (scheme.length > 0) {
             NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@://", scheme]];
-            if (url && [[UIApplication sharedApplication] canOpenURL:url]) {
-                [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
-            }
+            if (url) [app openURL:url options:@{} completionHandler:nil];
         }
     });
-}
-
-static void HCIHandleHIDEvent(void *target, void *refcon, void *queue, IOHIDEventRef event) {
-    if (!event) return;
-    if (HCIIsInCooldown()) {
-        return;
-    }
-    [[HCIIdleController sharedInstance] recordUserActivity];
 }
 
 @implementation HCIIdleController
@@ -111,7 +96,6 @@ static void HCIHandleHIDEvent(void *target, void *refcon, void *queue, IOHIDEven
         _launchedClockByIdle = NO;
         _lastAutomatedActionTime = 0;
         [self reloadSettings];
-        [self setupHIDMonitoring];
         [self scheduleIdleTimer];
     }
     return self;
@@ -143,42 +127,20 @@ static void HCIHandleHIDEvent(void *target, void *refcon, void *queue, IOHIDEven
     }
 }
 
-- (void)setupHIDMonitoring {
-    void *iokitHandle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
-    if (!iokitHandle) {
-        NSLog(@"[HomeClockIdle] IOKit konnte nicht geladen werden.");
-        return;
-    }
-
-    HCI_IOHIDEventSystemClientCreate_t createFn = (HCI_IOHIDEventSystemClientCreate_t)dlsym(iokitHandle, "IOHIDEventSystemClientCreate");
-    HCI_IOHIDEventSystemClientScheduleWithDispatchQueue_t scheduleFn = (HCI_IOHIDEventSystemClientScheduleWithDispatchQueue_t)dlsym(iokitHandle, "IOHIDEventSystemClientScheduleWithDispatchQueue");
-    HCI_IOHIDEventSystemClientRegisterEventCallback_t registerFn = (HCI_IOHIDEventSystemClientRegisterEventCallback_t)dlsym(iokitHandle, "IOHIDEventSystemClientRegisterEventCallback");
-
-    if (!createFn || !scheduleFn || !registerFn) {
-        NSLog(@"[HomeClockIdle] IOKit HIDEventSystemClient Symbole nicht verfügbar.");
-        return;
-    }
-
-    IOHIDEventSystemClientRef client = createFn(kCFAllocatorDefault);
-    if (!client) return;
-
-    dispatch_queue_t hidQueue = dispatch_queue_create("com.example.homeclockidle.hid", DISPATCH_QUEUE_SERIAL);
-    scheduleFn(client, hidQueue);
-    registerFn(client, HCIHandleHIDEvent, (__bridge void *)self, NULL);
-}
-
 - (void)scheduleIdleTimer {
-    [self.idleTimer invalidate];
-    self.idleTimer = nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.idleTimer invalidate];
+        self.idleTimer = nil;
 
-    __weak typeof(self) weakSelf = self;
-    self.idleTimer = [NSTimer scheduledTimerWithTimeInterval:self.idleTimeout
-                                                   repeats:NO
-                                                     block:^(NSTimer * _Nonnull timer) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        [strongSelf handleIdleTimeoutReached];
-    }];
+        __weak typeof(self) weakSelf = self;
+        self.idleTimer = [NSTimer scheduledTimerWithTimeInterval:self.idleTimeout
+                                                       repeats:NO
+                                                         block:^(NSTimer * _Nonnull timer) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf handleIdleTimeoutReached];
+        }];
+    });
 }
 
 - (void)handleIdleTimeoutReached {
@@ -186,7 +148,6 @@ static void HCIHandleHIDEvent(void *target, void *refcon, void *queue, IOHIDEven
         [self scheduleIdleTimer];
         return;
     }
-
     if (self.launchedClockByIdle) {
         return;
     }
@@ -214,16 +175,23 @@ static void HCIHandleHIDEvent(void *target, void *refcon, void *queue, IOHIDEven
 
 @end
 
+// Direkter Touch-Hook auf UIWindow in SpringBoard (erkennt Touches auch während offener Apps)
+%hook UIWindow
+
+- (void)sendEvent:(UIEvent *)event {
+    %orig;
+    if (event.type == UIEventTypeTouches) {
+        [[HCIIdleController sharedInstance] recordUserActivity];
+    }
+}
+
+%end
+
 %hook SpringBoard
 
 - (void)applicationDidFinishLaunching:(id)application {
     %orig;
     [HCIIdleController sharedInstance];
-}
-
-- (void)_handleSystemUIServiceWillLaunch {
-    %orig;
-    [[HCIIdleController sharedInstance] reloadSettings];
 }
 
 %end
