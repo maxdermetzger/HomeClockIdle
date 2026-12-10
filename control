@@ -1,0 +1,9 @@
+Package: com.example.homeclockidle
+Name: HomeClockIdle
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: Launches a configurable clock/standby app after inactivity and returns to Home on touch.
+Maintainer: Developer <dev@example.com>
+Author: Developer <dev@example.com>
+Section: Tweaks
+Depends: mobilesubstrate, firmware (>= 15.0)
